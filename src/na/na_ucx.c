@@ -144,6 +144,7 @@ struct na_ucx_addr {
     void *close_request;        /* Close request */
     hg_atomic_int32_t refcount; /* Reference counter */
     hg_atomic_int32_t status;   /* Connection state */
+    bool connect;               /* Issued from a connection request */
 };
 
 /* Map (used to cache addresses) */
@@ -567,6 +568,12 @@ na_ucp_put(ucp_ep_h ep, void *buf, size_t buf_size, uint64_t remote_addr,
     ucp_rkey_h rkey, void *request);
 
 /**
+ * Put callback.
+ */
+static void
+na_ucp_put_cb(void *request, ucs_status_t status, void *user_data);
+
+/**
  * RMA get.
  */
 static na_return_t
@@ -574,10 +581,22 @@ na_ucp_get(ucp_ep_h ep, void *buf, size_t buf_size, uint64_t remote_addr,
     ucp_rkey_h rkey, void *request);
 
 /**
- * RMA callback.
+ * Get callback.
  */
 static void
-na_ucp_rma_cb(void *request, ucs_status_t status, void *user_data);
+na_ucp_get_cb(void *request, ucs_status_t status, void *user_data);
+
+/**
+ * Flush an endpoint to guarantee remote completion of a prior RMA put.
+ */
+static na_return_t
+na_ucp_flush(ucp_ep_h ep, void *request);
+
+/**
+ * RMA flush callback.
+ */
+static void
+na_ucp_flush_cb(void *request, ucs_status_t status, void *user_data);
 
 /*---------------------------------------------------------------------------*/
 /* NA UCX helpers                                                            */
@@ -745,6 +764,7 @@ na_ucx_unexpected_info_free(
 static na_return_t
 na_ucx_rma(struct na_ucx_class *na_ucx_class, na_context_t *context,
     na_cb_type_t cb_type, na_cb_t callback, void *arg,
+    na_ucp_rma_op_t ucp_rma_op, const char *ucp_rma_op_string,
     struct na_ucx_mem_handle *local_mem_handle, na_offset_t local_offset,
     struct na_ucx_mem_handle *remote_mem_handle, na_offset_t remote_offset,
     size_t length, struct na_ucx_addr *na_ucx_addr,
@@ -2400,7 +2420,7 @@ na_ucp_put(ucp_ep_h ep, void *buf, size_t buf_size, uint64_t remote_addr,
 {
     const ucp_request_param_t rma_params = {
         .op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK | UCP_OP_ATTR_FIELD_REQUEST,
-        .cb = {.send = na_ucp_rma_cb},
+        .cb = {.send = na_ucp_put_cb},
         .request = request};
     ucs_status_ptr_t status_ptr;
     na_return_t ret;
@@ -2411,7 +2431,7 @@ na_ucp_put(ucp_ep_h ep, void *buf, size_t buf_size, uint64_t remote_addr,
         NA_LOG_SUBSYS_DEBUG(rma, "ucp_put_nbx() completed immediately");
 
         /* Directly execute callback */
-        na_ucp_rma_cb(request, UCS_OK, NULL);
+        na_ucp_put_cb(request, UCS_OK, NULL);
     } else
         NA_CHECK_SUBSYS_ERROR(rma, UCS_PTR_IS_ERR(status_ptr), error, ret,
             na_ucs_status_to_na(UCS_PTR_STATUS(status_ptr)),
@@ -2427,13 +2447,43 @@ error:
 }
 
 /*---------------------------------------------------------------------------*/
+static void
+na_ucp_put_cb(void *request, ucs_status_t status, void NA_UNUSED *user_data)
+{
+    struct na_ucx_op_id *na_ucx_op_id = (struct na_ucx_op_id *) request;
+    na_return_t cb_ret;
+
+    NA_LOG_SUBSYS_DEBUG(
+        rma, "ucp_put_nbx() completed (%s)", ucs_status_string(status));
+
+    /* Local completion of a put only means the source buffer can be reused, it
+     * does not guarantee the data is visible in the remote process memory.
+     * Flush the endpoint to force remote completion and defer the NA completion
+     * until the flush completes. Gets are unaffected: local completion of a get
+     * means the data has already been delivered into the local buffer. */
+    if (status == UCS_OK) {
+        cb_ret = na_ucp_flush(na_ucx_op_id->addr->ucp_ep, na_ucx_op_id);
+        NA_CHECK_SUBSYS_NA_ERROR(rma, done, cb_ret, "na_ucp_flush() failed");
+
+        return; /* Completion deferred to na_ucp_flush_cb() */
+    } else if (status == UCS_ERR_CANCELED)
+        NA_GOTO_DONE(done, cb_ret, NA_CANCELED);
+    else
+        NA_GOTO_SUBSYS_ERROR(rma, done, cb_ret, na_ucs_status_to_na(status),
+            "na_ucp_rma_cb() failed (%s)", ucs_status_string(status));
+
+done:
+    na_ucx_complete(na_ucx_op_id, cb_ret);
+}
+
+/*---------------------------------------------------------------------------*/
 static na_return_t
 na_ucp_get(ucp_ep_h ep, void *buf, size_t buf_size, uint64_t remote_addr,
     ucp_rkey_h rkey, void *request)
 {
     const ucp_request_param_t rma_params = {
         .op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK | UCP_OP_ATTR_FIELD_REQUEST,
-        .cb = {.send = na_ucp_rma_cb},
+        .cb = {.send = na_ucp_get_cb},
         .request = request};
     ucs_status_ptr_t status_ptr;
     na_return_t ret;
@@ -2444,7 +2494,7 @@ na_ucp_get(ucp_ep_h ep, void *buf, size_t buf_size, uint64_t remote_addr,
         NA_LOG_SUBSYS_DEBUG(rma, "ucp_get_nbx() completed immediately");
 
         /* Directly execute callback */
-        na_ucp_rma_cb(request, UCS_OK, NULL);
+        na_ucp_get_cb(request, UCS_OK, NULL);
     } else
         NA_CHECK_SUBSYS_ERROR(rma, UCS_PTR_IS_ERR(status_ptr), error, ret,
             na_ucs_status_to_na(UCS_PTR_STATUS(status_ptr)),
@@ -2461,13 +2511,13 @@ error:
 
 /*---------------------------------------------------------------------------*/
 static void
-na_ucp_rma_cb(void *request, ucs_status_t status, void NA_UNUSED *user_data)
+na_ucp_get_cb(void *request, ucs_status_t status, void NA_UNUSED *user_data)
 {
     struct na_ucx_op_id *na_ucx_op_id = (struct na_ucx_op_id *) request;
     na_return_t cb_ret;
 
     NA_LOG_SUBSYS_DEBUG(
-        rma, "ucp_put/get_nbx() completed (%s)", ucs_status_string(status));
+        rma, "ucp_get_nbx() completed (%s)", ucs_status_string(status));
 
     if (status == UCS_OK)
         NA_GOTO_DONE(done, cb_ret, NA_SUCCESS);
@@ -2475,7 +2525,63 @@ na_ucp_rma_cb(void *request, ucs_status_t status, void NA_UNUSED *user_data)
         NA_GOTO_DONE(done, cb_ret, NA_CANCELED);
     else
         NA_GOTO_SUBSYS_ERROR(rma, done, cb_ret, na_ucs_status_to_na(status),
-            "na_ucp_rma_cb() failed (%s)", ucs_status_string(status));
+            "na_ucp_get_cb() failed (%s)", ucs_status_string(status));
+
+done:
+    na_ucx_complete(na_ucx_op_id, cb_ret);
+}
+
+/*---------------------------------------------------------------------------*/
+static na_return_t
+na_ucp_flush(ucp_ep_h ep, void *request)
+{
+    const ucp_request_param_t flush_params = {
+        .op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK | UCP_OP_ATTR_FIELD_REQUEST,
+        .cb = {.send = na_ucp_flush_cb},
+        .request = request};
+    ucs_status_ptr_t status_ptr;
+    na_return_t ret;
+
+    /* Reuse the op ID as the flush request: the put has completed by now and
+     * UCX allows posting new operations from within completion callbacks. */
+    status_ptr = ucp_ep_flush_nbx(ep, &flush_params);
+    if (status_ptr == NULL) {
+        /* Check for immediate completion */
+        NA_LOG_SUBSYS_DEBUG(rma, "ucp_ep_flush_nbx() completed immediately");
+
+        /* Directly execute callback */
+        na_ucp_flush_cb(request, UCS_OK, NULL);
+    } else
+        NA_CHECK_SUBSYS_ERROR(rma, UCS_PTR_IS_ERR(status_ptr), error, ret,
+            na_ucs_status_to_na(UCS_PTR_STATUS(status_ptr)),
+            "ucp_ep_flush_nbx() failed (%s)",
+            ucs_status_string(UCS_PTR_STATUS(status_ptr)));
+
+    NA_LOG_SUBSYS_DEBUG(rma, "ucp_ep_flush_nbx() was posted");
+
+    return NA_SUCCESS;
+
+error:
+    return ret;
+}
+
+/*---------------------------------------------------------------------------*/
+static void
+na_ucp_flush_cb(void *request, ucs_status_t status, void NA_UNUSED *user_data)
+{
+    struct na_ucx_op_id *na_ucx_op_id = (struct na_ucx_op_id *) request;
+    na_return_t cb_ret;
+
+    NA_LOG_SUBSYS_DEBUG(
+        rma, "ucp_ep_flush_nbx() completed (%s)", ucs_status_string(status));
+
+    if (status == UCS_OK)
+        NA_GOTO_DONE(done, cb_ret, NA_SUCCESS);
+    if (status == UCS_ERR_CANCELED)
+        NA_GOTO_DONE(done, cb_ret, NA_CANCELED);
+    else
+        NA_GOTO_SUBSYS_ERROR(rma, done, cb_ret, na_ucs_status_to_na(status),
+            "na_ucp_flush_cb() failed (%s)", ucs_status_string(status));
 
 done:
     na_ucx_complete(na_ucx_op_id, cb_ret);
@@ -2746,6 +2852,7 @@ na_ucx_addr_map_insert(struct na_ucx_class *na_ucx_class,
             (void *) na_ucx_addr, &na_ucx_addr->ucp_ep);
         NA_CHECK_SUBSYS_NA_ERROR(
             addr, error, ret, "Could not connect UCP endpoint");
+        na_ucx_addr->connect = true;
     }
     NA_LOG_SUBSYS_DEBUG(addr, "UCP ep for addr %p is %p", (void *) na_ucx_addr,
         (void *) na_ucx_addr->ucp_ep);
@@ -3105,6 +3212,7 @@ na_ucx_addr_reset(struct na_ucx_addr *na_ucx_addr, ucs_sock_addr_t *addr_key)
     na_ucx_addr->ucp_ep = NULL;
     hg_atomic_init32(&na_ucx_addr->refcount, 1);
     hg_atomic_init32(&na_ucx_addr->status, 0);
+    na_ucx_addr->connect = false;
 
     if (addr_key && addr_key->addr) {
         memcpy(&na_ucx_addr->ss_addr, addr_key->addr, addr_key->addrlen);
@@ -3234,6 +3342,7 @@ na_ucx_unexpected_info_free(
 static na_return_t
 na_ucx_rma(struct na_ucx_class NA_UNUSED *na_ucx_class, na_context_t *context,
     na_cb_type_t cb_type, na_cb_t callback, void *arg,
+    na_ucp_rma_op_t ucp_rma_op, const char *ucp_rma_op_string,
     struct na_ucx_mem_handle *local_mem_handle, na_offset_t local_offset,
     struct na_ucx_mem_handle *remote_mem_handle, na_offset_t remote_offset,
     size_t length, struct na_ucx_addr *na_ucx_addr,
@@ -3255,7 +3364,8 @@ na_ucx_rma(struct na_ucx_class NA_UNUSED *na_ucx_class, na_context_t *context,
      * the address if required. */
 
     /* Check addr to ensure the EP for that addr is still valid */
-    if (!(hg_atomic_get32(&na_ucx_addr->status) & NA_UCX_ADDR_RESOLVED)) {
+    if (na_ucx_addr->connect &&
+        !(hg_atomic_get32(&na_ucx_addr->status) & NA_UCX_ADDR_RESOLVED)) {
         ret = na_ucx_addr_map_update(
             na_ucx_class, &na_ucx_class->addr_map, na_ucx_addr);
         NA_CHECK_SUBSYS_NA_ERROR(
@@ -3266,8 +3376,7 @@ na_ucx_rma(struct na_ucx_class NA_UNUSED *na_ucx_class, na_context_t *context,
 
     NA_UCX_OP_RESET(na_ucx_op_id, context, cb_type, callback, arg, na_ucx_addr);
 
-    na_ucx_op_id->info.rma.ucp_rma_op =
-        (cb_type == NA_CB_PUT) ? na_ucp_put : na_ucp_get;
+    na_ucx_op_id->info.rma.ucp_rma_op = ucp_rma_op;
     na_ucx_op_id->info.rma.buf =
         (char *) local_mem_handle->desc.base + local_offset;
     na_ucx_op_id->info.rma.remote_addr =
@@ -3286,7 +3395,8 @@ na_ucx_rma(struct na_ucx_class NA_UNUSED *na_ucx_class, na_context_t *context,
         na_ucx_op_id->info.rma.buf, na_ucx_op_id->info.rma.buf_size,
         na_ucx_op_id->info.rma.remote_addr, na_ucx_op_id->info.rma.remote_key,
         na_ucx_op_id);
-    NA_CHECK_SUBSYS_NA_ERROR(rma, release, ret, "Could not post rma operation");
+    NA_CHECK_SUBSYS_NA_ERROR(rma, release, ret,
+        "Could not post rma operation (%s)", ucp_rma_op_string);
 
     return NA_SUCCESS;
 
@@ -3433,7 +3543,17 @@ na_ucx_check_protocol(const char *protocol_name)
         .field_mask = UCP_PARAM_FIELD_FEATURES, .features = NA_UCX_FEATURES};
     ucp_context_h context = NULL;
     ucs_status_t status;
+    unsigned int runtime_major_version, runtime_minor_version,
+        runtime_patch_version;
     bool accept = false;
+
+    ucp_get_version(
+        &runtime_major_version, &runtime_minor_version, &runtime_patch_version);
+
+    NA_LOG_SUBSYS_INFO(cls,
+        "Querying info on UCX (runtime v%u.%u.%u, API v%u.%u)",
+        runtime_major_version, runtime_minor_version, runtime_patch_version,
+        UCP_API_MAJOR, UCP_API_MINOR);
 
     status = ucp_config_read(NULL, NULL, &config);
     NA_CHECK_SUBSYS_ERROR_NORET(cls, status != UCS_OK, done,
@@ -4066,7 +4186,8 @@ na_ucx_msg_send_unexpected(na_class_t NA_UNUSED *na_class,
         na_cb_type_to_string(na_ucx_op_id->completion_data.callback_info.type));
 
     /* Check addr to ensure the EP for that addr is still valid */
-    if (!(hg_atomic_get32(&na_ucx_addr->status) & NA_UCX_ADDR_RESOLVED)) {
+    if (na_ucx_addr->connect &&
+        !(hg_atomic_get32(&na_ucx_addr->status) & NA_UCX_ADDR_RESOLVED)) {
         struct na_ucx_class *na_ucx_class = NA_UCX_CLASS(na_class);
 
         ret = na_ucx_addr_map_update(
@@ -4149,7 +4270,8 @@ na_ucx_msg_send_expected(na_class_t NA_UNUSED *na_class, na_context_t *context,
         na_cb_type_to_string(na_ucx_op_id->completion_data.callback_info.type));
 
     /* Check addr to ensure the EP for that addr is still valid */
-    if (!(hg_atomic_get32(&na_ucx_addr->status) & NA_UCX_ADDR_RESOLVED)) {
+    if (na_ucx_addr->connect &&
+        !(hg_atomic_get32(&na_ucx_addr->status) & NA_UCX_ADDR_RESOLVED)) {
         struct na_ucx_class *na_ucx_class = NA_UCX_CLASS(na_class);
 
         ret = na_ucx_addr_map_update(
@@ -4489,9 +4611,10 @@ na_ucx_put(na_class_t *na_class, na_context_t *context, na_cb_t callback,
     na_op_id_t *op_id)
 {
     return na_ucx_rma(NA_UCX_CLASS(na_class), context, NA_CB_PUT, callback, arg,
-        (struct na_ucx_mem_handle *) local_mem_handle, local_offset,
-        (struct na_ucx_mem_handle *) remote_mem_handle, remote_offset, length,
-        (struct na_ucx_addr *) remote_addr, (struct na_ucx_op_id *) op_id);
+        na_ucp_put, "na_ucp_put", (struct na_ucx_mem_handle *) local_mem_handle,
+        local_offset, (struct na_ucx_mem_handle *) remote_mem_handle,
+        remote_offset, length, (struct na_ucx_addr *) remote_addr,
+        (struct na_ucx_op_id *) op_id);
 }
 
 /*---------------------------------------------------------------------------*/
@@ -4503,9 +4626,10 @@ na_ucx_get(na_class_t *na_class, na_context_t *context, na_cb_t callback,
     na_op_id_t *op_id)
 {
     return na_ucx_rma(NA_UCX_CLASS(na_class), context, NA_CB_GET, callback, arg,
-        (struct na_ucx_mem_handle *) local_mem_handle, local_offset,
-        (struct na_ucx_mem_handle *) remote_mem_handle, remote_offset, length,
-        (struct na_ucx_addr *) remote_addr, (struct na_ucx_op_id *) op_id);
+        na_ucp_get, "na_ucp_get", (struct na_ucx_mem_handle *) local_mem_handle,
+        local_offset, (struct na_ucx_mem_handle *) remote_mem_handle,
+        remote_offset, length, (struct na_ucx_addr *) remote_addr,
+        (struct na_ucx_op_id *) op_id);
 }
 
 /*---------------------------------------------------------------------------*/
